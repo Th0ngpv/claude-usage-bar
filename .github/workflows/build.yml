@@ -1,0 +1,44 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write # to create the release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: call .\build.cmd
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = (Get-Item ClaudeUsageBar.exe).VersionInfo.FileVersion
+          if ("v$version" -ne $tag) { throw "Tag $tag does not match the exe version $version" }
+
+          # This version's section of the changelog becomes the release notes.
+          $log = Get-Content CHANGELOG.md -Raw
+          $m = [regex]::Match($log, "(?ms)^## $([regex]::Escape($tag))\s*`$(.*?)(?=^## |\z)")
+          if (-not $m.Success) { throw "No changelog entry for $tag" }
+          $m.Groups[1].Value.Trim() | Set-Content notes.md
+
+          $hash = (Get-FileHash ClaudeUsageBar.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  ClaudeUsageBar.exe" | Set-Content ClaudeUsageBar.exe.sha256
+
+          gh release create $tag ClaudeUsageBar.exe ClaudeUsageBar.exe.sha256 --title "Claude Usage Bar $tag" --notes-file notes.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
