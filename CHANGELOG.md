@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.0
+
+- Projects: graphs are colored by which projects used the most, estimated from Claude Code's logs on your PC
+- Point at a graph to see the busiest project at that time
+- Notification when a limit you hit has reset, naming the chats waiting to continue
+- Graphs now fill in the times the bar wasn't running, so they are useful from the first run
+- Menu options to hide projects and turn off the notification
+
 ## v1.2.0
 
 - Graphs: hover to see how each limit built up, with the forecast as a dashed line

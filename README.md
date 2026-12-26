@@ -2,15 +2,16 @@
 
 See your Claude usage limits at a glance, in the empty left corner of the Windows 11 taskbar.
 
-![The bar on the taskbar, showing 5-hour and 7-day usage, with a card above it graphing each limit and its forecast](docs/screenshot.png)
+![The bar on the taskbar, showing 5-hour and 7-day usage, with a card above it graphing each limit by project and its forecast](docs/screenshot.png)
 
 *Shown with sample data.*
 
 - **Two bars:** your 5-hour session and your 7-day limit. A bar turns red at 90%.
 - **Forecast:** see whether you'll run out before the reset at your current pace, and roughly when.
-- **Graphs:** see how your usage built up over the session and the week.
+- **Graphs:** see how your usage built up over the session and the week, and which projects used the most.
+- **Reset notification:** hear when a limit you hit has reset, and which chats are waiting to continue.
 - **Blends in:** transparent background, and it follows Windows light and dark mode.
-- **Small:** one exe under 50 KB, built from one C# file, with nothing else to install.
+- **Small:** one exe under 100 KB, built from one C# file, with nothing else to install.
 - **No token cost:** it reads usage from Claude Code's own `/usage` command.
 
 ## Requirements
@@ -31,9 +32,9 @@ The exe isn't code-signed, so Windows SmartScreen may warn you the first time. Y
 | Action | Result |
 | --- | --- |
 | Hover | Shows a graph of every limit, when it resets and the forecast |
-| Point at a graph | Shows the usage at that time |
+| Point at a graph | Shows the usage at that time, and the project using the most |
 | Click | Refreshes now (it also refreshes every 3 minutes) |
-| Right-click | Refresh, Start with Windows, Quit |
+| Right-click | Refresh, turn projects or notifications on and off, Start with Windows, Quit |
 
 The bar hides while a fullscreen app is in front.
 
@@ -65,10 +66,25 @@ It is an estimate that assumes you carry on at the same pace. Claude Code report
 Each graph runs from the start of the limit to its reset, with 100% as the dotted line at the top.
 
 - **Solid line:** your recorded usage.
-- **Thin line:** no readings, because the bar wasn't running. It just joins the readings on either side.
+- **Thin line:** an estimate for times the bar wasn't running, shaped by Claude Code's logs on your PC.
 - **Dashed line:** the forecast. It turns red if you'd run out early.
+- **Colors:** your top three projects. Everything else is "Other".
 
-Claude Code only reports current usage, so graphs fill in from when you first run the bar. Readings are kept for about 8 days in `%LOCALAPPDATA%\ClaudeUsageBar\history.csv`, and the bar doesn't send them anywhere.
+The numbers beside the project names add up to the limit's total. With 64% used, "webshop 36%" means that project used 36 of those 64 points.
+
+A project is the folder you opened Claude Code in. The split is an estimate: Claude Code only reports one total, so the bar shares each rise out by the tokens every project used at the time, weighted by API prices (output costs more than re-reading a cached conversation, for example). Usage from claude.ai, your phone or another computer can't be split, so it counts as "Other", or goes to a project you were using at the same moment.
+
+To hide project names, for example while sharing your screen, right-click and turn off **Show projects**.
+
+## When a limit resets
+
+If you use up a limit, or a Claude Code chat is stopped by one, you get a Windows notification about a minute after it resets. It names the chats that are waiting for you, and so does the details card. The bar never continues a chat itself.
+
+Claude Code can do that in the terminal: see **Continue automatically at usage limit** in its `/config`.
+
+## Your data
+
+Everything stays on your PC. The bar reads token counts, times and folder names from Claude Code's logs in `%USERPROFILE%\.claude\projects`. Those files also hold your conversations, but the bar doesn't use, store or send that text. It saves usage percentages for about 8 days, and your menu choices, in `%LOCALAPPDATA%\ClaudeUsageBar`.
 
 ## Troubleshooting
 

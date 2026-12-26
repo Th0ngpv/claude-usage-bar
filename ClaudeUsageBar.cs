@@ -28,8 +28,8 @@ using Path = System.IO.Path;
 [assembly: System.Reflection.AssemblyTitle("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyProduct("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyDescription("Claude usage limits on the Windows taskbar")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.0")]
 
 class Limit
 {
@@ -139,14 +139,22 @@ static class Usage
         return limits;
     }
 
-    static DateTime? ParseReset(string s)
+    public static DateTime? ParseReset(string s) { return ParseReset(s, DateTime.Now); }
+
+    public static DateTime? ParseReset(string s, DateTime now)
     {
         DateTime t;
         var c = CultureInfo.InvariantCulture;
         if (DateTime.TryParseExact(s, new[] { "MMM d, h:mmtt", "MMM d, htt" }, c, DateTimeStyles.None, out t))
-            return t < DateTime.Now.AddDays(-30) ? t.AddYears(1) : t;
+            {
+            t = new DateTime(now.Year, t.Month, t.Day, t.Hour, t.Minute, 0);
+            return t < now.AddDays(-30) ? t.AddYears(1) : t;
+        }
         if (DateTime.TryParseExact(s, new[] { "h:mmtt", "htt" }, c, DateTimeStyles.None, out t))
-            return t < DateTime.Now ? t.AddDays(1) : t;
+            {
+            t = now.Date + t.TimeOfDay;
+            return t < now ? t.AddDays(1) : t;
+        }
         return null;
     }
 }
@@ -235,6 +243,286 @@ class History
     }
 }
 
+// ---------------------------------------------------------------- projects
+
+struct Use // one Claude reply
+{
+    public DateTime Time;
+    public string Project; // log folder, one per folder Claude Code was opened in
+    public double Weight;  // relative cost
+}
+
+class Stop // a chat cut off by a usage limit and not continued since
+{
+    public string Folder;
+    public DateTime Time, ResetAt;
+}
+
+class Activity
+{
+    public List<Use> Uses = new List<Use>(); // oldest first
+    public Dictionary<string, string> Names = new Dictionary<string, string>();
+    public List<Stop> Stops = new List<Stop>();
+}
+
+// Reads token counts, times and folder names from Claude Code's own logs on this PC.
+// Each scan only reads what was added since the last one.
+class TokenLog
+{
+    class LogFile { public long Offset; public Stop Stop; }
+
+    static readonly TimeSpan Keep = TimeSpan.FromDays(8);
+    readonly string root;
+    readonly Dictionary<string, LogFile> files = new Dictionary<string, LogFile>();
+    readonly Dictionary<string, Use> uses = new Dictionary<string, Use>(); // by message id: replies span several lines
+    readonly Dictionary<string, string> names = new Dictionary<string, string>();
+    readonly HashSet<string> exactNames = new HashSet<string>();
+    readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+
+    public TokenLog(string projectsFolder) { root = projectsFolder; }
+
+    public static string DefaultRoot()
+    {
+        string config = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+        if (string.IsNullOrEmpty(config))
+            config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+        return Path.Combine(config, "projects");
+    }
+
+    public Activity Scan(DateTime now)
+    {
+        foreach (string dir in Try(() => Directory.GetDirectories(root)))
+            ScanFolder(dir, Path.GetFileName(dir), true, now);
+        foreach (string id in uses.Where(u => now - u.Value.Time > Keep).Select(u => u.Key).ToList()) uses.Remove(id);
+        return new Activity
+        {
+            Uses = uses.Values.OrderBy(u => u.Time).ToList(),
+            Names = new Dictionary<string, string>(names),
+            Stops = files.Values.Where(f => f.Stop != null).Select(f => f.Stop).OrderBy(x => x.Time).ToList()
+        };
+    }
+
+    static string[] Try(Func<string[]> list)
+    {
+        try { return list(); }
+        catch (IOException) { return new string[0]; }
+        catch (UnauthorizedAccessException) { return new string[0]; }
+    }
+
+    void ScanFolder(string dir, string project, bool top, DateTime now)
+    {
+        foreach (string file in Try(() => Directory.GetFiles(dir, "*.jsonl")))
+            try { ReadNew(file, project, top, now); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        foreach (string sub in Try(() => Directory.GetDirectories(dir))) ScanFolder(sub, project, false, now);
+    }
+
+    void ReadNew(string file, string project, bool chat, DateTime now)
+    {
+        var info = new FileInfo(file);
+        if (now - info.LastWriteTime > Keep) return;
+        LogFile f;
+        if (!files.TryGetValue(file, out f)) files[file] = f = new LogFile();
+        if (info.Length < f.Offset) f.Offset = 0; // rewritten
+        if (info.Length == f.Offset) return;
+
+        using (var s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16))
+        {
+            s.Seek(f.Offset, SeekOrigin.Begin);
+            var line = new MemoryStream();
+            var buffer = new byte[1 << 16];
+            int n;
+            while ((n = s.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                int from = 0, nl;
+                while ((nl = Array.IndexOf(buffer, (byte)10, from, n - from)) >= 0)
+                {
+                    line.Write(buffer, from, nl - from);
+                    f.Offset += line.Length + 1; // a half-written last line is left for next time
+                    ReadLine(Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length), f, project, chat, now);
+                    line.SetLength(0);
+                    from = nl + 1;
+                }
+                line.Write(buffer, from, n - from);
+            }
+        }
+    }
+
+    void ReadLine(string line, LogFile f, string project, bool chat, DateTime now)
+    {
+        bool reply = line.Contains("\"type\":\"assistant\"");
+        bool usage = reply && line.Contains("\"usage\"");
+        bool limit = chat && reply && line.Contains("\"rate_limit\"");
+        bool resumed = f.Stop != null && (reply || line.Contains("\"type\":\"user\""));
+        if (!usage && !limit && !resumed) return;
+
+        Dictionary<string, object> o;
+        try { o = json.Deserialize<Dictionary<string, object>>(line); }
+        catch (ArgumentException) { return; }
+        catch (InvalidOperationException) { return; }
+        if (o == null) return;
+        string type = Str(o, "type"), cwd = Str(o, "cwd");
+        DateTime time;
+        if ((type != "assistant" && type != "user") ||
+            !DateTime.TryParse(Str(o, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out time)) return;
+        var message = Obj(o, "message");
+
+        if (Str(o, "error") == "rate_limit")
+        {
+            Match m = Regex.Match(line, @"resets\s+([^(""]+?)\s*\(");
+            DateTime? at = m.Success ? Usage.ParseReset(m.Groups[1].Value, time) : null;
+            if (chat && at != null) f.Stop = new Stop { Folder = Leaf(cwd), Time = time, ResetAt = at.Value };
+            return;
+        }
+        f.Stop = null;
+
+        var u = message == null ? null : Obj(message, "usage");
+        if (type != "assistant" || u == null || now - time > Keep) return;
+        Name(project, cwd);
+        string id = Str(message, "id");
+        Use old;
+        bool seen = uses.TryGetValue(id, out old); // resumed chats repeat earlier replies
+        double w = Weight(Str(message, "model"), u);
+        uses[id] = new Use { Time = seen ? old.Time : time, Project = seen ? old.Project : project, Weight = seen ? Math.Max(w, old.Weight) : w };
+    }
+
+    // Log folders are named after the path with symbols replaced, so match that to find the real name.
+    void Name(string project, string cwd)
+    {
+        if (cwd == "" || exactNames.Contains(project)) return;
+        bool exact = string.Equals(Regex.Replace(cwd, "[^A-Za-z0-9]", "-"), project, StringComparison.OrdinalIgnoreCase);
+        if (exact) exactNames.Add(project);
+        if (exact || !names.ContainsKey(project)) names[project] = Leaf(cwd);
+    }
+
+    static string Leaf(string path)
+    {
+        string leaf = path.TrimEnd('\\', '/').Split('\\', '/').Last();
+        return leaf == "" ? path : leaf;
+    }
+
+    static string Str(Dictionary<string, object> o, string key)
+    {
+        object v;
+        return o.TryGetValue(key, out v) ? v as string ?? "" : "";
+    }
+
+    static Dictionary<string, object> Obj(Dictionary<string, object> o, string key)
+    {
+        object v;
+        return o.TryGetValue(key, out v) ? v as Dictionary<string, object> : null;
+    }
+
+    static double Num(Dictionary<string, object> o, string key)
+    {
+        object v;
+        return o != null && o.TryGetValue(key, out v) && v != null ? Convert.ToDouble(v, CultureInfo.InvariantCulture) : 0;
+    }
+
+    // API list prices stand in for how much each kind of token counts towards the limit.
+    // Input $/M and the cache-read multiplier; output is 5x input, cache writes 1.25x (5 min) or 2x (1 hour).
+    public static double Weight(string model, Dictionary<string, object> u)
+    {
+        double input = 5, read = 0.1; // older Opus
+        if (model.Contains("haiku")) input = model.Contains("haiku-4") ? 1 : 0.1;
+        else if (model.Contains("sonnet"))
+        {
+            input = model.Contains("sonnet-4") ? 3 : 2;
+            if (model.Contains("5-5") || model.Contains("5-6")) read = 0.05;
+        }
+        else if (model.Contains("fable") || model.Contains("mythos"))
+        {
+            input = model.Contains("5-2") ? 8 : 10;
+            if (model.Contains("5-1") || model.Contains("5-2")) read = 0.025;
+        }
+        else if (model.Contains("5-5") || model.Contains("5-6")) { input = 4; read = 0.05; }
+
+        double write = Num(u, "cache_creation_input_tokens"), hour = Num(Obj(u, "cache_creation"), "ephemeral_1h_input_tokens");
+        return input * (Num(u, "input_tokens") + 5 * Num(u, "output_tokens") + read * Num(u, "cache_read_input_tokens")
+            + 2 * hour + 1.25 * Math.Max(0, write - hour));
+    }
+}
+
+// Usage at one moment, split by project. Parts add up to Percent; "" is anything not seen on this PC.
+class Level
+{
+    public DateTime Time;
+    public double Percent;
+    public bool Estimated; // no reading here: shaped by the token logs instead
+    public Dictionary<string, double> Parts;
+}
+
+static class Breakdown
+{
+    static readonly TimeSpan Gap = TimeSpan.FromMinutes(20);
+
+    // Every rise between two readings is shared out by the tokens each project used in that time.
+    public static List<Level> Build(Limit l, List<Sample> samples, List<Use> uses, DateTime now)
+    {
+        DateTime start = l.ResetAt.Value - Forecast.Window(l);
+        var readings = samples.Where(x => x.Time > start && x.Time < now).ToList();
+        readings.Add(new Sample { Time = now, Percent = l.Percent });
+
+        var parts = new Dictionary<string, double>();
+        var levels = new List<Level> { new Level { Time = start, Parts = new Dictionary<string, double>() } };
+        var pending = new List<Use>(); // used, but the whole-number percentage hasn't moved yet
+        int next = uses.FindIndex(u => u.Time > start);
+        if (next < 0) next = uses.Count;
+        DateTime from = start;
+        double percent = 0;
+
+        foreach (Sample x in readings)
+        {
+            bool gap = x.Time - from > Gap;
+            int first = pending.Count;
+            while (next < uses.Count && uses[next].Time <= x.Time) pending.Add(uses[next++]);
+            double rise = x.Percent - percent, total = pending.Sum(u => u.Weight);
+
+            if (rise < 0) // usage was set back
+                foreach (string k in parts.Keys.ToList()) parts[k] *= percent > 0 ? x.Percent / percent : 0;
+            else if (rise > 0 && total <= 0) Raise(parts, "", rise);
+            else if (rise > 0)
+            {
+                double at = percent;
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    double step = rise * pending[i].Weight / total;
+                    if (gap && i >= first) // flat until this reply, then up
+                        levels.Add(Snapshot(pending[i].Time, at, true, parts));
+                    Raise(parts, pending[i].Project, step);
+                    at += step;
+                    if (gap && i >= first) levels.Add(Snapshot(pending[i].Time, at, true, parts));
+                }
+            }
+            if (rise != 0) pending.Clear();
+            levels.Add(Snapshot(x.Time, x.Percent, gap, parts));
+            percent = x.Percent;
+            from = x.Time;
+        }
+        return levels;
+    }
+
+    static void Raise(Dictionary<string, double> parts, string key, double by)
+    {
+        double v;
+        parts.TryGetValue(key, out v);
+        parts[key] = v + by;
+    }
+
+    static Level Snapshot(DateTime t, double p, bool estimated, Dictionary<string, double> parts)
+    {
+        return new Level { Time = t, Percent = p, Estimated = estimated, Parts = new Dictionary<string, double>(parts) };
+    }
+
+    // The project using the most around a given time, or null.
+    public static string Busiest(List<Use> uses, DateTime t, TimeSpan around)
+    {
+        return uses.Where(u => (u.Time - t).Duration() <= around).GroupBy(u => u.Project)
+            .OrderByDescending(g => g.Sum(u => u.Weight)).Select(g => g.Key).FirstOrDefault();
+    }
+}
+
 // ---------------------------------------------------------------- forecast
 
 class Estimate
@@ -283,6 +571,8 @@ static class Theme
     public static bool Light;
     public static readonly Brush Clay = B("#D97757");
     public static readonly Brush Alert = B("#E5534B");
+    public static readonly Brush[] Projects = { Clay, B("#5B7FE0"), B("#1FA08A") }; // checked for color blindness, in this order
+    public static Brush Other { get { return Light ? B("#B5B2A8") : B("#6E6C66"); } }
     public static Brush Text { get { return Light ? B("#1F1E1D") : B("#F5F4EE"); } }
     public static Brush Muted { get { return Light ? B("#6B6963") : B("#A6A39A"); } }
     public static Brush Track { get { return Light ? B("#26000000") : B("#2EF5F4EE"); } }
@@ -352,22 +642,22 @@ class Meter : Grid
 }
 
 // Usage across one limit's window, from its start to its reset.
-// Solid line: readings. Thin line: no readings (bar not running). Dashed: forecast.
+// Solid line: readings. Thin line: estimated, because the bar wasn't running. Dashed: forecast.
 class Chart : Canvas
 {
     const double Pad = 5;
-    static readonly TimeSpan Gap = TimeSpan.FromMinutes(20);
 
     readonly Limit limit;
-    readonly List<Sample> points = new List<Sample>(); // starts with the known 0% at the start of the window
-    readonly List<bool> gaps = new List<bool>();       // gaps[i]: readings are missing just before points[i]
+    readonly List<Level> levels = new List<Level>();
     readonly Estimate estimate;
     readonly DateTime start, end, now;
     readonly Line cross;
     readonly Ellipse probe;
-    readonly Action<string> readout; // null restores the normal text
+    readonly Action<string, DateTime?> readout; // (null, null) restores the normal text
 
-    public Chart(Limit l, List<Sample> samples, Estimate e, DateTime at, double w, double h, Action<string> show)
+    // colors: projects to show as their own layer, bottom first. Null draws one plain area.
+    public Chart(Limit l, List<Level> data, Dictionary<string, Brush> colors, Estimate e, DateTime at,
+        double w, double h, Action<string, DateTime?> show)
     {
         limit = l; estimate = e; now = at; readout = show;
         Width = w; Height = h;
@@ -377,25 +667,35 @@ class Chart : Canvas
 
         Rule(100, new DoubleCollection { 2, 3 });
         Rule(0, null);
+        Thin(data);
 
-        var raw = samples.Where(x => x.Time > start && x.Time <= now).ToList();
-        raw.Insert(0, new Sample { Time = start, Percent = 0 });
-        raw.Add(new Sample { Time = now, Percent = l.Percent });
-        Thin(raw);
-
-        var area = new Polygon { Fill = Theme.Clay, Opacity = 0.14 };
-        area.Points.Add(new Point(X(start), Y(0)));
-        foreach (Sample x in points) area.Points.Add(At(x));
-        area.Points.Add(new Point(X(now), Y(0)));
-        Children.Add(area);
-
-        for (int i = 1; i < points.Count; )
+        if (colors == null) Area(Theme.Clay, 0.14, x => 0, x => x.Percent);
+        else
         {
-            bool gap = gaps[i];
-            var line = Stroke(Theme.Clay, gap ? 1 : 2);
-            if (gap) line.Opacity = 0.6;
-            line.Points.Add(At(points[i - 1]));
-            do line.Points.Add(At(points[i++])); while (!gap && i < points.Count && !gaps[i]);
+            Func<Level, int, double> below = (x, n) => colors.Keys.Take(n).Sum(k => Part(x, k));
+            int i = 0;
+            foreach (var c in colors)
+            {
+                int n = i++;
+                Area(c.Value, 0.75, x => below(x, n), x => below(x, n + 1));
+            }
+            Area(Theme.Other, 0.75, x => below(x, colors.Count), x => x.Percent);
+            for (int n = 1; n <= colors.Count; n++) // thin gaps, so layers never rely on color alone
+            {
+                var edge = Stroke(Theme.Card, 1);
+                foreach (Level x in levels) edge.Points.Add(new Point(X(x.Time), Y(below(x, n))));
+                Children.Add(edge);
+            }
+        }
+
+        Brush ink = colors == null ? Theme.Clay : Theme.Text;
+        for (int i = 1; i < levels.Count; )
+        {
+            bool thin = levels[i].Estimated;
+            var line = Stroke(ink, thin ? 1 : colors == null ? 2 : 1.5);
+            if (thin) line.Opacity = 0.6;
+            line.Points.Add(At(levels[i - 1]));
+            while (i < levels.Count && levels[i].Estimated == thin) line.Points.Add(At(levels[i++]));
             Children.Add(line);
         }
 
@@ -409,32 +709,43 @@ class Chart : Canvas
             Children.Add(line);
             if (runsOut) Dot(Theme.Alert, 7, X(e.RunsOutAt.Value), Y(100));
         }
-        Dot(Theme.Clay, 8, X(now), Y(l.Percent));
+        Dot(ink, 8, X(now), Y(l.Percent));
 
         cross = new Line { Y1 = Y(100), Y2 = Y(0), Stroke = Theme.Muted, StrokeThickness = 1, Visibility = Visibility.Hidden };
         Children.Add(cross);
         probe = Dot(Theme.Text, 7, 0, 0);
         probe.Visibility = Visibility.Hidden;
         MouseMove += delegate(object o, MouseEventArgs a) { Probe(a.GetPosition(this).X); };
-        MouseLeave += delegate { cross.Visibility = probe.Visibility = Visibility.Hidden; readout(null); };
+        MouseLeave += delegate { cross.Visibility = probe.Visibility = Visibility.Hidden; readout(null, null); };
     }
 
     double X(DateTime t) { return Pad + (Width - 2 * Pad) * (t - start).TotalSeconds / (end - start).TotalSeconds; }
     double Y(double p) { return Pad + (Height - 2 * Pad) * (1 - Math.Max(0, Math.Min(100, p)) / 100); }
-    Point At(Sample x) { return new Point(X(x.Time), Y(x.Percent)); }
-    public int GapCount { get { return gaps.Count(g => g); } }
+    Point At(Level x) { return new Point(X(x.Time), Y(x.Percent)); }
 
-    // One reading per pixel is plenty. Gaps are found first, on the full data.
-    void Thin(List<Sample> raw)
+    static double Part(Level x, string project)
     {
-        for (int i = 0; i < raw.Count; i++)
+        double v;
+        return x.Parts.TryGetValue(project, out v) ? v : 0;
+    }
+
+    // One point per pixel is plenty.
+    void Thin(List<Level> data)
+    {
+        foreach (Level x in data)
         {
-            bool gap = i > 0 && raw[i].Time - raw[i - 1].Time > Gap;
-            int last = points.Count - 1;
-            if (last > 0 && !gap && (int)X(points[last].Time) == (int)X(raw[i].Time))
-                points[last] = raw[i];
-            else { points.Add(raw[i]); gaps.Add(gap); }
+            int last = levels.Count - 1;
+            if (last > 0 && levels[last].Estimated == x.Estimated && (int)X(levels[last].Time) == (int)X(x.Time)) levels[last] = x;
+            else levels.Add(x);
         }
+    }
+
+    void Area(Brush fill, double opacity, Func<Level, double> bottom, Func<Level, double> top)
+    {
+        var area = new Polygon { Fill = fill, Opacity = opacity };
+        foreach (Level x in levels) area.Points.Add(new Point(X(x.Time), Y(top(x))));
+        foreach (Level x in Enumerable.Reverse(levels)) area.Points.Add(new Point(X(x.Time), Y(bottom(x))));
+        Children.Add(area);
     }
 
     void Rule(double p, DoubleCollection dash)
@@ -460,17 +771,19 @@ class Chart : Canvas
         return d;
     }
 
-    // Crosshair: snaps to the nearest reading, or follows the forecast past "now".
+    // Crosshair: snaps to the nearest point, or follows the forecast past "now".
     public void Probe(double mouseX)
     {
         double f = Math.Max(0, Math.Min(1, (mouseX - Pad) / (Width - 2 * Pad)));
         DateTime t = start.AddSeconds((end - start).TotalSeconds * f);
         double p;
         string mark = "";
-        if (t <= now || estimate == null)
+        bool past = t <= now || estimate == null;
+        if (past)
         {
-            Sample near = points.OrderBy(x => Math.Abs((x.Time - t).TotalSeconds)).First();
+            Level near = levels.OrderBy(x => Math.Abs((x.Time - t).TotalSeconds)).First();
             t = near.Time; p = near.Percent;
+            if (near.Estimated && near.Time < now) mark = "~";
         }
         else
         {
@@ -481,7 +794,34 @@ class Chart : Canvas
         SetLeft(probe, X(t) - probe.Width / 2); SetTop(probe, Y(p) - probe.Height / 2);
         cross.Visibility = probe.Visibility = Visibility.Visible;
         string when = end - start > TimeSpan.FromDays(1) ? t.ToString("ddd ") + t.ToString("t") : t.ToString("t");
-        readout(when + " · " + mark + Math.Round(p).ToString(CultureInfo.InvariantCulture) + "%");
+        readout(when + " · " + mark + Math.Round(p).ToString(CultureInfo.InvariantCulture) + "%", past ? t : (DateTime?)null);
+    }
+}
+
+// Menu choices, kept next to the history.
+class Settings
+{
+    readonly string file;
+    readonly HashSet<string> off = new HashSet<string>();
+
+    public Settings(string path)
+    {
+        file = path;
+        try { if (File.Exists(file)) off.UnionWith(File.ReadAllLines(file)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    public bool this[string name]
+    {
+        get { return !off.Contains(name); }
+        set
+        {
+            if (value) off.Remove(name); else off.Add(name);
+            try { Directory.CreateDirectory(Path.GetDirectoryName(file)); File.WriteAllLines(file, off); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 }
 
@@ -498,8 +838,15 @@ class Bar : Window
     Spark spark;
     Popup popup;
     List<Limit> limits;
-    readonly History history = new History(Path.Combine(Environment.GetFolderPath(
-        Environment.SpecialFolder.LocalApplicationData), AppName, "history.csv"), DateTime.Now);
+    static readonly string DataFolder = Path.Combine(Environment.GetFolderPath(
+        Environment.SpecialFolder.LocalApplicationData), AppName);
+    readonly History history = new History(Path.Combine(DataFolder, "history.csv"), DateTime.Now);
+    readonly Settings settings = new Settings(Path.Combine(DataFolder, "turned-off.txt"));
+    readonly TokenLog log = new TokenLog(TokenLog.DefaultRoot());
+    Activity activity = new Activity();
+    readonly string[] slots = new string[Theme.Projects.Length]; // project shown in each color
+    DateTime? resetDue;     // when to announce the next reset
+    System.Windows.Forms.NotifyIcon toast;
     readonly DispatcherTimer closing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
     Border card;
     string error;
@@ -650,6 +997,9 @@ class Bar : Window
             bool spent = false;
             try { got = Usage.Fetch(out spent); }
             catch (Exception ex) { err = ex.Message; }
+            Activity seen = null;
+            try { seen = log.Scan(DateTime.Now); }
+            catch (Exception) { } // the logs are a bonus; usage still shows without them
             Dispatcher.BeginInvoke(new Action(delegate
             {
                 busy = false;
@@ -661,6 +1011,8 @@ class Bar : Window
                     updated = DateTime.Now;
                     history.Add(got, updated);
                 }
+                if (seen != null) activity = seen;
+                AnnounceReset(DateTime.Now);
                 spark.Pulse(false);
                 Render(true);
             }));
@@ -670,13 +1022,86 @@ class Bar : Window
     void Tick()
     {
         Dock();
-        if (!paused && DateTime.Now - lastTry >= Every) Refresh();
+        if (!paused && (DateTime.Now - lastTry >= Every || (resetDue <= DateTime.Now && lastTry < resetDue))) Refresh();
         if (Theme.ReadLight() != Theme.Light)
         {
             popup.IsOpen = false;
             Theme.Light = !Theme.Light;
             Build();
         }
+    }
+
+    // ------------------------------------------------------------ limit reset
+
+    // Chats that hit a limit which has since reset, and that nobody has continued.
+    public static List<Stop> Waiting(Activity a, DateTime now)
+    {
+        return a.Stops.Where(s => s.ResetAt <= now && now - s.ResetAt < TimeSpan.FromDays(1)).ToList();
+    }
+
+    public static string WaitingText(List<Stop> waiting)
+    {
+        var names = waiting.Select(s => s.Folder).Distinct().ToList();
+        string list = string.Join(", ", names.Take(3)) + (names.Count > 3 ? " +" + (names.Count - 3) : "");
+        return (waiting.Count == 1 ? "1 chat is" : waiting.Count + " chats are") + " waiting to continue: " + list;
+    }
+
+    // The next reset worth announcing: a chat was stopped by it, or the limit was used up.
+    // A minute's grace lets chats that continue by themselves do so first.
+    public static DateTime? NextReset(Activity a, List<Limit> limits, DateTime now)
+    {
+        var due = a.Stops.Select(s => s.ResetAt)
+            .Concat((limits ?? new List<Limit>()).Where(l => l.Percent >= 100 && l.ResetAt != null).Select(l => l.ResetAt.Value))
+            .Where(t => t > now).ToList();
+        return due.Count == 0 ? (DateTime?)null : due.Min().AddSeconds(75);
+    }
+
+    void AnnounceReset(DateTime now)
+    {
+        if (resetDue != null && now >= resetDue)
+        {
+            resetDue = null;
+            var waiting = Waiting(activity, now);
+            if (settings["reset-notification"])
+                Toast("Claude limit reset", waiting.Count > 0 ? WaitingText(waiting) : "You can use Claude again.");
+        }
+        if (resetDue == null) resetDue = NextReset(activity, limits, now);
+    }
+
+    // Windows notifications need a tray icon; it goes away once the message has been seen.
+    void Toast(string title, string text)
+    {
+        CloseToast();
+        using (var bmp = new System.Drawing.Bitmap(32, 32))
+        {
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+            using (var pen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(0xD9, 0x77, 0x57), 3))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                for (int i = 0; i < 11; i++)
+                {
+                    double a = i * 2 * Math.PI / 11 - Math.PI / 2;
+                    g.DrawLine(pen, 16, 16, 16 + (float)Math.Cos(a) * 14, 16 + (float)Math.Sin(a) * 14);
+                }
+            }
+            IntPtr icon = bmp.GetHicon();
+            toast = new System.Windows.Forms.NotifyIcon
+            {
+                Icon = (System.Drawing.Icon)System.Drawing.Icon.FromHandle(icon).Clone(), Text = title, Visible = true
+            };
+            Native.DestroyIcon(icon);
+        }
+        toast.MouseClick += delegate { CloseToast(); };
+        toast.BalloonTipClicked += delegate { CloseToast(); };
+        toast.ShowBalloonTip(10000, title, text, System.Windows.Forms.ToolTipIcon.None);
+    }
+
+    void CloseToast()
+    {
+        if (toast == null) return;
+        toast.Visible = false;
+        toast.Dispose();
+        toast = null;
     }
 
     // Sit at the left edge of the taskbar, above it, and get out of the way of fullscreen apps.
@@ -713,12 +1138,21 @@ class Bar : Window
 
     // ------------------------------------------------------------ details card
 
-    void OpenPopup() { closing.Stop(); FillPopup(); popup.IsOpen = true; }
+    void OpenPopup() { closing.Stop(); CloseToast(); FillPopup(); popup.IsOpen = true; }
 
     void FillPopup()
     {
         var stack = new StackPanel { Width = 232 };
         stack.Children.Add(Label("Claude usage", 13, Theme.Text, FontWeights.SemiBold));
+        var waiting = Waiting(activity, DateTime.Now);
+        if (waiting.Count > 0)
+        {
+            var w = Label(WaitingText(waiting), 11, Theme.Text, FontWeights.Normal);
+            w.TextWrapping = TextWrapping.Wrap;
+            w.Margin = new Thickness(0, 6, 0, 0);
+            stack.Children.Add(w);
+        }
+        var charts = BuildLevels(DateTime.Now);
         if (limits != null)
             foreach (Limit l in limits)
             {
@@ -729,12 +1163,32 @@ class Bar : Window
                 head.Children.Add(pct);
                 stack.Children.Add(head);
                 Estimate e = Forecast.Get(l, history.Of(l), DateTime.Now);
-                if (l.ResetAt != null && l.ResetAt.Value > DateTime.Now)
+                List<Level> levels;
+                if (charts.TryGetValue(l, out levels))
                 {
+                    var colors = Colors(levels);
+                    var legend = colors == null ? null : Legend(levels.Last(), colors);
+                    var hint = Label("", 11, Theme.Muted, FontWeights.Normal);
                     string normal = pct.Text;
-                    stack.Children.Add(new Chart(l, history.Of(l), e, DateTime.Now, 242, 58,
-                        t => pct.Text = t ?? normal) { Margin = new Thickness(-5, 0, -5, 0) });
+                    TimeSpan around = TimeSpan.FromSeconds(Forecast.Window(l).TotalSeconds / 40);
+                    stack.Children.Add(new Chart(l, levels, colors, e, DateTime.Now, 242, 58, (text, at) =>
+                    {
+                        pct.Text = text ?? normal;
+                        if (legend == null) return;
+                        legend.Visibility = text == null ? Visibility.Visible : Visibility.Hidden;
+                        string busy = at == null ? null : Breakdown.Busiest(activity.Uses, at.Value, around);
+                        hint.Text = text == null ? "" : at == null ? "Forecast"
+                            : busy == null ? "No Claude Code use on this PC then" : "Mostly " + Short(NameOf(busy), 28);
+                    }) { Margin = new Thickness(-5, 0, -5, 0) });
                     stack.Children.Add(TimeAxis(l));
+                    if (legend != null)
+                    {
+                        var g = new Grid { Margin = new Thickness(0, 5, 0, 0) };
+                        hint.VerticalAlignment = VerticalAlignment.Top;
+                        g.Children.Add(legend);
+                        g.Children.Add(hint);
+                        stack.Children.Add(g);
+                    }
                 }
                 else
                 {
@@ -772,6 +1226,66 @@ class Bar : Window
         card.BorderThickness = new Thickness(1);
         card.Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 2, Opacity = 0.35 };
         card.Child = stack;
+    }
+
+    Dictionary<Limit, List<Level>> BuildLevels(DateTime now)
+    {
+        var all = new Dictionary<Limit, List<Level>>();
+        if (limits == null) return all;
+        foreach (Limit l in limits.Where(x => x.ResetAt > now))
+            all[l] = Breakdown.Build(l, history.Of(l), activity.Uses, now);
+
+        // The projects that matter most in any graph get a color, and keep it while they stay on top.
+        var rank = new Dictionary<string, double>();
+        foreach (Level x in all.Values.Select(v => v.Last()))
+            foreach (var part in x.Parts.Where(k => k.Key != "" && k.Value >= 0.5))
+            {
+                double best;
+                rank.TryGetValue(part.Key, out best);
+                rank[part.Key] = Math.Max(best, part.Value / x.Percent);
+            }
+        var top = rank.OrderByDescending(k => k.Value).Take(slots.Length).Select(k => k.Key).ToList();
+        for (int i = 0; i < slots.Length; i++) if (!top.Contains(slots[i])) slots[i] = null;
+        foreach (string p in top.Where(p => !slots.Contains(p))) slots[Array.IndexOf(slots, null)] = p;
+        return all;
+    }
+
+    // Colors for the projects in one graph, or null to draw it plain.
+    Dictionary<string, Brush> Colors(List<Level> levels)
+    {
+        if (!settings["projects"]) return null;
+        var c = new Dictionary<string, Brush>();
+        for (int i = 0; i < slots.Length; i++)
+            if (slots[i] != null && levels.Any(x => x.Parts.ContainsKey(slots[i]))) c[slots[i]] = Theme.Projects[i];
+        return c.Count == 0 ? null : c;
+    }
+
+    string NameOf(string project)
+    {
+        string n;
+        return activity.Names.TryGetValue(project, out n) ? n : project;
+    }
+
+    static string Short(string s, int max) { return s.Length <= max ? s : s.Substring(0, max - 1) + "…"; }
+
+    WrapPanel Legend(Level now, Dictionary<string, Brush> colors)
+    {
+        var panel = new WrapPanel();
+        var rows = colors.Select(c => new { Name = Short(NameOf(c.Key), 16), Brush = c.Value, Value = now.Parts.ContainsKey(c.Key) ? now.Parts[c.Key] : 0 })
+            .OrderByDescending(x => x.Value).ToList();
+        rows.Add(new { Name = "Other", Brush = Theme.Other, Value = now.Percent - rows.Sum(x => x.Value) });
+        foreach (var x in rows.Where(x => x.Value >= 0.5))
+        {
+            var item = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 10, 2) };
+            item.Children.Add(new Border
+            {
+                Width = 8, Height = 8, CornerRadius = new CornerRadius(2), Background = x.Brush,
+                Margin = new Thickness(0, 1, 5, 0), VerticalAlignment = VerticalAlignment.Center
+            });
+            item.Children.Add(Label(x.Name + " " + Pct(x.Value), 11, Theme.Text, FontWeights.Normal));
+            panel.Children.Add(item);
+        }
+        return panel;
     }
 
     static UIElement TimeAxis(Limit l)
@@ -854,7 +1368,7 @@ class Bar : Window
     <Setter Property='Template'><Setter.Value>
       <ControlTemplate TargetType='MenuItem'>
         <Border x:Name='b' Background='Transparent' CornerRadius='5' Padding='10,6'>
-          <DockPanel MinWidth='140'>
+          <DockPanel MinWidth='170'>
             <TextBlock x:Name='c' DockPanel.Dock='Right' Text='&#x2713;' Foreground='#D97757' FontWeight='Bold' Visibility='Hidden'/>
             <ContentPresenter ContentSource='Header'/>
           </DockPanel>
@@ -872,6 +1386,13 @@ class Bar : Window
         return (ResourceDictionary)System.Windows.Markup.XamlReader.Parse(xaml);
     }
 
+    MenuItem Toggle(string text, string setting)
+    {
+        var item = new MenuItem { Header = text, IsChecked = settings[setting] };
+        item.Click += delegate { settings[setting] = !settings[setting]; };
+        return item;
+    }
+
     void OpenMenu()
     {
         popup.IsOpen = false;
@@ -885,9 +1406,13 @@ class Bar : Window
         refresh.Click += delegate { paused = false; Refresh(); };
         var login = new MenuItem { Header = "Start with Windows", IsChecked = StartsAtLogin };
         login.Click += delegate { StartsAtLogin = !StartsAtLogin; };
+        var projects = Toggle("Show projects", "projects");
+        var notify = Toggle("Notify when limit resets", "reset-notification");
         var quit = new MenuItem { Header = "Quit" };
-        quit.Click += delegate { Application.Current.Shutdown(); };
+        quit.Click += delegate { CloseToast(); Application.Current.Shutdown(); };
         menu.Items.Add(refresh);
+        menu.Items.Add(projects);
+        menu.Items.Add(notify);
         menu.Items.Add(login);
         menu.Items.Add(quit);
         Native.SetForegroundWindow(hwnd); // so that clicking elsewhere closes the menu
@@ -955,5 +1480,6 @@ static class Native
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int max);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+    [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc cb, uint pid, uint tid, uint flags);
 }
