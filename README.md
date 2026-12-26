@@ -2,9 +2,10 @@
 
 See your Claude usage limits at a glance, in the empty left corner of the Windows 11 taskbar.
 
-![The bar on the taskbar, showing 5-hour and 7-day usage, with the details card open above it](docs/screenshot.png)
+![The bar on the taskbar, showing 5-hour and 7-day usage and forecasts, with the details card open above it](docs/screenshot.png)
 
 - **Two bars:** your 5-hour session and your 7-day limit. A bar turns red at 90%.
+- **Forecast:** see whether you'll run out before the reset at your current pace, and roughly when.
 - **Blends in:** transparent background, and it follows Windows light and dark mode.
 - **Small:** one 30 KB exe built from one C# file, with nothing else to install.
 - **No token cost:** it reads usage from Claude Code's own `/usage` command.
@@ -26,7 +27,7 @@ The exe isn't code-signed, so Windows SmartScreen may warn you the first time. Y
 
 | Action | Result |
 | --- | --- |
-| Hover | Shows every limit and when it resets |
+| Hover | Shows every limit, when it resets and the forecast |
 | Click | Refreshes now (it also refreshes every 3 minutes) |
 | Right-click | Refresh, Start with Windows, Quit |
 
@@ -45,6 +46,15 @@ claude -p "/usage" --output-format json --no-session-persistence --safe-mode
 The bar makes no network requests of its own, and it never reads your Claude login. Claude Code does the talking, as it does when you type `/usage` yourself.
 
 If a Claude Code version ever treats `/usage` as a real prompt, that check would use some tokens. The bar looks at the reported cost, and stops refreshing automatically if it is above zero.
+
+## Forecast
+
+The faded part of each bar shows where your usage is heading by the reset. If you're on course to run out first, it turns red along with the percentage, and the details card shows roughly when.
+
+- **Session (5h):** uses your pace over the last hour, so it reacts when you speed up or slow down. Until the bar has been running for 30 minutes, it uses your average since the session started.
+- **Week:** uses your average since the week started, so nights and breaks are counted.
+
+It is an estimate that assumes you carry on at the same pace. Claude Code reports whole percentages, so expect it to move around a little. Early in a session (15 minutes) or week (12 hours), it says "Too early to estimate".
 
 ## Troubleshooting
 

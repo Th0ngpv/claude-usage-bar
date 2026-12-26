@@ -28,8 +28,8 @@ using Path = System.IO.Path;
 [assembly: System.Reflection.AssemblyTitle("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyProduct("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyDescription("Claude usage limits on the Windows taskbar")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0")]
 
 class Limit
 {
@@ -151,6 +151,56 @@ static class Usage
     }
 }
 
+// ---------------------------------------------------------------- forecast
+
+class Estimate
+{
+    public double AtReset;      // projected percent used when the limit resets
+    public DateTime? RunsOutAt; // set only if that happens before the reset
+}
+
+// Session: pace over the last hour, so slowing down shows up quickly.
+// Week, or without enough history yet: average pace since the limit started.
+class Forecast
+{
+    struct Sample { public DateTime Time; public double Percent; }
+    static readonly TimeSpan Recent = TimeSpan.FromMinutes(60), MinRecent = TimeSpan.FromMinutes(30);
+
+    readonly List<Sample> session = new List<Sample>();
+    DateTime sessionReset;
+
+    static bool IsSession(Limit l) { return l.Name == "Current session"; }
+
+    public void Add(Limit l, DateTime now)
+    {
+        if (!IsSession(l) || l.ResetAt == null) return;
+        bool newWindow = Math.Abs((l.ResetAt.Value - sessionReset).TotalMinutes) > 10
+            || (session.Count > 0 && l.Percent < session[session.Count - 1].Percent);
+        if (newWindow) session.Clear();
+        sessionReset = l.ResetAt.Value;
+        session.Add(new Sample { Time = now, Percent = l.Percent });
+        session.RemoveAll(x => now - x.Time > Recent);
+    }
+
+    // Null when there is no reset time or it is too early to say.
+    public Estimate Get(Limit l, DateTime now)
+    {
+        if (l.ResetAt == null || l.ResetAt.Value <= now) return null;
+        TimeSpan window = IsSession(l) ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7);
+        TimeSpan left = l.ResetAt.Value - now, elapsed = window - left;
+        if (elapsed < (IsSession(l) ? TimeSpan.FromMinutes(15) : TimeSpan.FromHours(12))) return null;
+
+        double perHour = l.Percent / elapsed.TotalHours;
+        if (IsSession(l) && session.Count > 1 && now - session[0].Time >= MinRecent)
+            perHour = (l.Percent - session[0].Percent) / (now - session[0].Time).TotalHours;
+
+        var e = new Estimate { AtReset = l.Percent + perHour * left.TotalHours };
+        if (l.Percent < 100 && e.AtReset >= 100)
+            e.RunsOutAt = now.AddHours((100 - l.Percent) / perHour);
+        return e;
+    }
+}
+
 // ---------------------------------------------------------------- ui
 
 static class Theme
@@ -181,7 +231,7 @@ static class Theme
 
 class Meter : Grid
 {
-    readonly Border fill;
+    readonly Border fill, ghost; // ghost: where the forecast says usage will be at reset
     readonly double width;
 
     public Meter(double w, double h)
@@ -189,6 +239,12 @@ class Meter : Grid
         width = w; Width = w; Height = h;
         VerticalAlignment = VerticalAlignment.Center;
         Children.Add(new Border { Background = Theme.Track, CornerRadius = new CornerRadius(h / 2) });
+        ghost = new Border
+        {
+            CornerRadius = new CornerRadius(h / 2), Width = 0, Opacity = 0.35,
+            HorizontalAlignment = HorizontalAlignment.Left, Background = Theme.Clay
+        };
+        Children.Add(ghost);
         fill = new Border
         {
             CornerRadius = new CornerRadius(h / 2), Width = 0,
@@ -197,18 +253,25 @@ class Meter : Grid
         Children.Add(fill);
     }
 
-    public void Set(double percent, bool animate)
+    public void Set(double percent, Estimate estimate, bool animate)
+    {
+        fill.Background = percent >= 90 ? Theme.Alert : Theme.Clay;
+        ghost.Background = estimate != null && estimate.RunsOutAt != null ? Theme.Alert : Theme.Clay;
+        Size(fill, percent, animate);
+        Size(ghost, estimate == null ? 0 : estimate.AtReset, animate);
+    }
+
+    void Size(Border b, double percent, bool animate)
     {
         double p = Math.Max(0, Math.Min(100, percent));
         double target = p <= 0 ? 0 : Math.Max(Height, width * p / 100);
-        fill.Background = p >= 90 ? Theme.Alert : Theme.Clay;
         if (animate)
-            fill.BeginAnimation(WidthProperty, new DoubleAnimation(target, TimeSpan.FromMilliseconds(500))
+            b.BeginAnimation(WidthProperty, new DoubleAnimation(target, TimeSpan.FromMilliseconds(500))
             { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         else
         {
-            fill.BeginAnimation(WidthProperty, null);
-            fill.Width = target;
+            b.BeginAnimation(WidthProperty, null);
+            b.Width = target;
         }
     }
 }
@@ -226,6 +289,7 @@ class Bar : Window
     Spark spark;
     Popup popup;
     List<Limit> limits;
+    readonly Forecast forecast = new Forecast();
     string error;
     DateTime updated, lastTry;
     bool busy, paused;
@@ -340,12 +404,18 @@ class Bar : Window
     void Render(bool animate)
     {
         Limit s = Find("Current session"), w = Find("Current week");
-        sessionMeter.Set(s == null ? 0 : s.Percent, animate);
-        weekMeter.Set(w == null ? 0 : w.Percent, animate);
-        sessionText.Text = s == null ? "–" : Pct(s.Percent);
-        weekText.Text = w == null ? "–" : Pct(w.Percent);
+        ShowRow(s, sessionMeter, sessionText, animate);
+        ShowRow(w, weekMeter, weekText, animate);
         ((UIElement)root.Child).Opacity = error == null ? 1 : 0.5; // dimmed = numbers may be stale
         if (popup.IsOpen) FillPopup();
+    }
+
+    void ShowRow(Limit l, Meter meter, TextBlock text, bool animate)
+    {
+        Estimate e = l == null ? null : forecast.Get(l, DateTime.Now);
+        meter.Set(l == null ? 0 : l.Percent, e, animate);
+        text.Text = l == null ? "–" : Pct(l.Percent);
+        text.Foreground = e != null && e.RunsOutAt != null ? Theme.Alert : Theme.Text;
     }
 
     void Refresh()
@@ -366,7 +436,12 @@ class Bar : Window
                 busy = false;
                 error = err;
                 if (spent) paused = true;
-                if (got != null) { limits = got; updated = DateTime.Now; }
+                if (got != null)
+                {
+                    limits = got;
+                    updated = DateTime.Now;
+                    foreach (Limit l in got) forecast.Add(l, updated);
+                }
                 spark.Pulse(false);
                 Render(true);
             }));
@@ -435,13 +510,19 @@ class Bar : Window
                 head.Children.Add(pct);
                 stack.Children.Add(head);
                 var m = new Meter(232, 5);
-                m.Set(l.Percent, false);
+                Estimate e = forecast.Get(l, DateTime.Now);
+                m.Set(l.Percent, e, false);
                 stack.Children.Add(m);
                 if (l.ResetText != "")
                 {
                     var r = Label(ResetLabel(l), 11, Theme.Muted, FontWeights.Normal);
                     r.Margin = new Thickness(0, 5, 0, 0);
                     stack.Children.Add(r);
+                    bool runsOut = l.Percent >= 100 || (e != null && e.RunsOutAt != null);
+                    var f1 = Label(EstimateLabel(l, e), 11, runsOut ? Theme.Alert : Theme.Muted, FontWeights.Normal);
+                    f1.Margin = new Thickness(0, 2, 0, 0);
+                    f1.TextWrapping = TextWrapping.Wrap;
+                    stack.Children.Add(f1);
                 }
             }
         string foot = error != null ? error + ". Click to retry."
@@ -470,15 +551,29 @@ class Bar : Window
         return n.Replace("Current week (", "Week, ").Replace(")", "");
     }
 
+    public static string EstimateLabel(Limit l, Estimate e)
+    {
+        if (l.Percent >= 100) return "Limit reached";
+        if (e == null) return "Too early to estimate";
+        if (e.RunsOutAt == null) return "At this pace, about " + Pct(Math.Min(99, e.AtReset)) + " used by reset";
+        DateTime t = e.RunsOutAt.Value;
+        string when = t - DateTime.Now < TimeSpan.FromHours(12) ? t.ToString("t") : t.ToString("ddd ") + t.ToString("t");
+        return "Runs out about " + when + ", " + Span(l.ResetAt.Value - t) + " before reset";
+    }
+
+    static string Span(TimeSpan t)
+    {
+        return t.TotalDays >= 1 ? (int)t.TotalDays + "d " + t.Hours + "h"
+            : t.TotalHours >= 1 ? t.Hours + "h " + t.Minutes + "m"
+            : t.Minutes + "m";
+    }
+
     static string ResetLabel(Limit l)
     {
         if (l.ResetAt == null) return "Resets " + l.ResetText;
         TimeSpan left = l.ResetAt.Value - DateTime.Now;
         if (left.TotalMinutes < 1) return "Resetting now";
-        string s = left.TotalDays >= 1 ? (int)left.TotalDays + "d " + left.Hours + "h"
-            : left.TotalHours >= 1 ? left.Hours + "h " + left.Minutes + "m"
-            : left.Minutes + "m";
-        return "Resets in " + s + " · " + l.ResetText;
+        return "Resets in " + Span(left) + " · " + l.ResetText;
     }
 
     // ------------------------------------------------------------ menu

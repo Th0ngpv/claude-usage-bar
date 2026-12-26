@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.0
+
+- Forecast: see whether you'll run out before the reset at your current pace, and roughly when
+- The faded part of each bar shows where usage is heading, and turns red if you'd run out early
+
 ## v1.0.0
 
 First release.
