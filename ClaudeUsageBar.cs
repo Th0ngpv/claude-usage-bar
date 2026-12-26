@@ -28,8 +28,8 @@ using Path = System.IO.Path;
 [assembly: System.Reflection.AssemblyTitle("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyProduct("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyDescription("Claude usage limits on the Windows taskbar")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0")]
 
 class Limit
 {
@@ -151,6 +151,90 @@ static class Usage
     }
 }
 
+// ---------------------------------------------------------------- history
+
+struct Sample
+{
+    public DateTime Time, Reset;
+    public double Percent;
+    public string Name;
+}
+
+// Readings from the last 8 days, kept in a small local CSV so graphs survive a restart.
+class History
+{
+    static readonly TimeSpan Keep = TimeSpan.FromDays(8);
+    readonly string file;
+    List<Sample> all = new List<Sample>();
+    DateTime pruned;
+
+    public History(string path, DateTime now)
+    {
+        file = path;
+        try
+        {
+            if (File.Exists(file))
+                foreach (string line in File.ReadAllLines(file))
+                {
+                    Sample x;
+                    if (TryParse(line, out x) && x.Time <= now) all.Add(x);
+                }
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        Prune(now);
+    }
+
+    public void Add(List<Limit> limits, DateTime now)
+    {
+        var added = limits.Where(l => l.ResetAt != null).Select(l => new Sample
+        { Time = now, Reset = l.ResetAt.Value, Percent = l.Percent, Name = l.Name }).ToList();
+        all.AddRange(added);
+        // If the file can't be written, graphs still work until the bar closes.
+        try { File.AppendAllLines(file, added.Select(Format)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        if (now - pruned > TimeSpan.FromDays(1)) Prune(now);
+    }
+
+    // Readings that belong to the limit's current window, oldest first.
+    public List<Sample> Of(Limit l)
+    {
+        if (l.ResetAt == null) return new List<Sample>();
+        return all.Where(x => x.Name == l.Name && Math.Abs((x.Reset - l.ResetAt.Value).TotalMinutes) <= 10).ToList();
+    }
+
+    void Prune(DateTime now)
+    {
+        pruned = now;
+        int before = all.Count;
+        all = all.Where(x => now - x.Time <= Keep).OrderBy(x => x.Time).ToList();
+        if (all.Count == before) return;
+        try { File.WriteAllLines(file, all.Select(Format)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    static string Format(Sample x)
+    {
+        return x.Time.ToUniversalTime().ToString("s") + "Z," + x.Reset.ToUniversalTime().ToString("s") + "Z," +
+            x.Percent.ToString(CultureInfo.InvariantCulture) + "," + x.Name;
+    }
+
+    static bool TryParse(string line, out Sample x)
+    {
+        x = new Sample();
+        string[] f = line.Split(new[] { ',' }, 4);
+        var c = CultureInfo.InvariantCulture;
+        if (f.Length < 4 || !DateTime.TryParse(f[0], c, DateTimeStyles.None, out x.Time)
+            || !DateTime.TryParse(f[1], c, DateTimeStyles.None, out x.Reset)
+            || !double.TryParse(f[2], NumberStyles.Float, c, out x.Percent)) return false;
+        x.Name = f[3];
+        return true;
+    }
+}
+
 // ---------------------------------------------------------------- forecast
 
 class Estimate
@@ -161,38 +245,29 @@ class Estimate
 
 // Session: pace over the last hour, so slowing down shows up quickly.
 // Week, or without enough history yet: average pace since the limit started.
-class Forecast
+static class Forecast
 {
-    struct Sample { public DateTime Time; public double Percent; }
     static readonly TimeSpan Recent = TimeSpan.FromMinutes(60), MinRecent = TimeSpan.FromMinutes(30);
 
-    readonly List<Sample> session = new List<Sample>();
-    DateTime sessionReset;
-
     static bool IsSession(Limit l) { return l.Name == "Current session"; }
-
-    public void Add(Limit l, DateTime now)
-    {
-        if (!IsSession(l) || l.ResetAt == null) return;
-        bool newWindow = Math.Abs((l.ResetAt.Value - sessionReset).TotalMinutes) > 10
-            || (session.Count > 0 && l.Percent < session[session.Count - 1].Percent);
-        if (newWindow) session.Clear();
-        sessionReset = l.ResetAt.Value;
-        session.Add(new Sample { Time = now, Percent = l.Percent });
-        session.RemoveAll(x => now - x.Time > Recent);
-    }
+    public static TimeSpan Window(Limit l) { return IsSession(l) ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7); }
 
     // Null when there is no reset time or it is too early to say.
-    public Estimate Get(Limit l, DateTime now)
+    public static Estimate Get(Limit l, List<Sample> samples, DateTime now)
     {
         if (l.ResetAt == null || l.ResetAt.Value <= now) return null;
-        TimeSpan window = IsSession(l) ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7);
-        TimeSpan left = l.ResetAt.Value - now, elapsed = window - left;
+        TimeSpan left = l.ResetAt.Value - now, elapsed = Window(l) - left;
         if (elapsed < (IsSession(l) ? TimeSpan.FromMinutes(15) : TimeSpan.FromHours(12))) return null;
 
         double perHour = l.Percent / elapsed.TotalHours;
-        if (IsSession(l) && session.Count > 1 && now - session[0].Time >= MinRecent)
-            perHour = (l.Percent - session[0].Percent) / (now - session[0].Time).TotalHours;
+        if (IsSession(l))
+        {
+            var recent = samples.Where(x => now - x.Time <= Recent).ToList();
+            for (int i = recent.Count - 1; i > 0; i--) // ignore anything before usage was set back
+                if (recent[i].Percent < recent[i - 1].Percent) { recent.RemoveRange(0, i); break; }
+            if (recent.Count > 1 && now - recent[0].Time >= MinRecent)
+                perHour = Math.Max(0, l.Percent - recent[0].Percent) / (now - recent[0].Time).TotalHours;
+        }
 
         var e = new Estimate { AtReset = l.Percent + perHour * left.TotalHours };
         if (l.Percent < 100 && e.AtReset >= 100)
@@ -276,6 +351,140 @@ class Meter : Grid
     }
 }
 
+// Usage across one limit's window, from its start to its reset.
+// Solid line: readings. Thin line: no readings (bar not running). Dashed: forecast.
+class Chart : Canvas
+{
+    const double Pad = 5;
+    static readonly TimeSpan Gap = TimeSpan.FromMinutes(20);
+
+    readonly Limit limit;
+    readonly List<Sample> points = new List<Sample>(); // starts with the known 0% at the start of the window
+    readonly List<bool> gaps = new List<bool>();       // gaps[i]: readings are missing just before points[i]
+    readonly Estimate estimate;
+    readonly DateTime start, end, now;
+    readonly Line cross;
+    readonly Ellipse probe;
+    readonly Action<string> readout; // null restores the normal text
+
+    public Chart(Limit l, List<Sample> samples, Estimate e, DateTime at, double w, double h, Action<string> show)
+    {
+        limit = l; estimate = e; now = at; readout = show;
+        Width = w; Height = h;
+        Background = Brushes.Transparent; // the whole plot is the hover target
+        end = l.ResetAt.Value;
+        start = end - Forecast.Window(l);
+
+        Rule(100, new DoubleCollection { 2, 3 });
+        Rule(0, null);
+
+        var raw = samples.Where(x => x.Time > start && x.Time <= now).ToList();
+        raw.Insert(0, new Sample { Time = start, Percent = 0 });
+        raw.Add(new Sample { Time = now, Percent = l.Percent });
+        Thin(raw);
+
+        var area = new Polygon { Fill = Theme.Clay, Opacity = 0.14 };
+        area.Points.Add(new Point(X(start), Y(0)));
+        foreach (Sample x in points) area.Points.Add(At(x));
+        area.Points.Add(new Point(X(now), Y(0)));
+        Children.Add(area);
+
+        for (int i = 1; i < points.Count; )
+        {
+            bool gap = gaps[i];
+            var line = Stroke(Theme.Clay, gap ? 1 : 2);
+            if (gap) line.Opacity = 0.6;
+            line.Points.Add(At(points[i - 1]));
+            do line.Points.Add(At(points[i++])); while (!gap && i < points.Count && !gaps[i]);
+            Children.Add(line);
+        }
+
+        if (e != null)
+        {
+            bool runsOut = e.RunsOutAt != null;
+            var line = Stroke(runsOut ? Theme.Alert : Theme.Muted, 1.5);
+            line.StrokeDashArray = new DoubleCollection { 2, 2.5 };
+            line.Points.Add(new Point(X(now), Y(l.Percent)));
+            line.Points.Add(new Point(X(runsOut ? e.RunsOutAt.Value : end), Y(e.AtReset)));
+            Children.Add(line);
+            if (runsOut) Dot(Theme.Alert, 7, X(e.RunsOutAt.Value), Y(100));
+        }
+        Dot(Theme.Clay, 8, X(now), Y(l.Percent));
+
+        cross = new Line { Y1 = Y(100), Y2 = Y(0), Stroke = Theme.Muted, StrokeThickness = 1, Visibility = Visibility.Hidden };
+        Children.Add(cross);
+        probe = Dot(Theme.Text, 7, 0, 0);
+        probe.Visibility = Visibility.Hidden;
+        MouseMove += delegate(object o, MouseEventArgs a) { Probe(a.GetPosition(this).X); };
+        MouseLeave += delegate { cross.Visibility = probe.Visibility = Visibility.Hidden; readout(null); };
+    }
+
+    double X(DateTime t) { return Pad + (Width - 2 * Pad) * (t - start).TotalSeconds / (end - start).TotalSeconds; }
+    double Y(double p) { return Pad + (Height - 2 * Pad) * (1 - Math.Max(0, Math.Min(100, p)) / 100); }
+    Point At(Sample x) { return new Point(X(x.Time), Y(x.Percent)); }
+    public int GapCount { get { return gaps.Count(g => g); } }
+
+    // One reading per pixel is plenty. Gaps are found first, on the full data.
+    void Thin(List<Sample> raw)
+    {
+        for (int i = 0; i < raw.Count; i++)
+        {
+            bool gap = i > 0 && raw[i].Time - raw[i - 1].Time > Gap;
+            int last = points.Count - 1;
+            if (last > 0 && !gap && (int)X(points[last].Time) == (int)X(raw[i].Time))
+                points[last] = raw[i];
+            else { points.Add(raw[i]); gaps.Add(gap); }
+        }
+    }
+
+    void Rule(double p, DoubleCollection dash)
+    {
+        Children.Add(new Line
+        {
+            X1 = Pad, X2 = Width - Pad, Y1 = Y(p), Y2 = Y(p),
+            Stroke = Theme.Track, StrokeThickness = 1, StrokeDashArray = dash
+        });
+    }
+
+    static Polyline Stroke(Brush b, double w)
+    {
+        return new Polyline { Stroke = b, StrokeThickness = w, StrokeLineJoin = PenLineJoin.Round };
+    }
+
+    Ellipse Dot(Brush b, double size, double x, double y)
+    {
+        double full = size + 4; // with a ring in the card color, so it stands off the line
+        var d = new Ellipse { Width = full, Height = full, Fill = b, Stroke = Theme.Card, StrokeThickness = 2 };
+        SetLeft(d, x - full / 2); SetTop(d, y - full / 2);
+        Children.Add(d);
+        return d;
+    }
+
+    // Crosshair: snaps to the nearest reading, or follows the forecast past "now".
+    public void Probe(double mouseX)
+    {
+        double f = Math.Max(0, Math.Min(1, (mouseX - Pad) / (Width - 2 * Pad)));
+        DateTime t = start.AddSeconds((end - start).TotalSeconds * f);
+        double p;
+        string mark = "";
+        if (t <= now || estimate == null)
+        {
+            Sample near = points.OrderBy(x => Math.Abs((x.Time - t).TotalSeconds)).First();
+            t = near.Time; p = near.Percent;
+        }
+        else
+        {
+            p = Math.Min(100, limit.Percent + (estimate.AtReset - limit.Percent) * (t - now).TotalSeconds / (end - now).TotalSeconds);
+            mark = "~";
+        }
+        cross.X1 = cross.X2 = X(t);
+        SetLeft(probe, X(t) - probe.Width / 2); SetTop(probe, Y(p) - probe.Height / 2);
+        cross.Visibility = probe.Visibility = Visibility.Visible;
+        string when = end - start > TimeSpan.FromDays(1) ? t.ToString("ddd ") + t.ToString("t") : t.ToString("t");
+        readout(when + " · " + mark + Math.Round(p).ToString(CultureInfo.InvariantCulture) + "%");
+    }
+}
+
 class Bar : Window
 {
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -289,7 +498,10 @@ class Bar : Window
     Spark spark;
     Popup popup;
     List<Limit> limits;
-    readonly Forecast forecast = new Forecast();
+    readonly History history = new History(Path.Combine(Environment.GetFolderPath(
+        Environment.SpecialFolder.LocalApplicationData), AppName, "history.csv"), DateTime.Now);
+    readonly DispatcherTimer closing = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+    Border card;
     string error;
     DateTime updated, lastTry;
     bool busy, paused;
@@ -326,6 +538,7 @@ class Bar : Window
         var dock = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         dock.Tick += delegate { Tick(); };
         dock.Start();
+        closing.Tick += delegate { closing.Stop(); popup.IsOpen = false; };
         Refresh();
 
         if (peek) Loaded += delegate { popup.StaysOpen = true; OpenPopup(); };
@@ -361,7 +574,13 @@ class Bar : Window
             AllowsTransparency = true, PopupAnimation = PopupAnimation.Fade, StaysOpen = true
         };
         root.MouseEnter += delegate { root.Background = Theme.Hover; OpenPopup(); };
-        root.MouseLeave += delegate { root.Background = Theme.B("#01000000"); popup.IsOpen = false; };
+        root.MouseLeave += delegate { root.Background = Theme.B("#01000000"); closing.Start(); };
+        // A short delay lets the mouse travel from the bar to the card to explore the graphs.
+        card = new Border();
+        card.MouseEnter += delegate { closing.Stop(); };
+        card.MouseLeave += delegate { closing.Start(); };
+        card.MouseLeftButtonUp += delegate { paused = false; Refresh(); };
+        popup.Child = card;
         root.MouseLeftButtonUp += delegate { paused = false; Refresh(); };
         root.MouseRightButtonUp += delegate { OpenMenu(); };
         Content = root;
@@ -412,7 +631,7 @@ class Bar : Window
 
     void ShowRow(Limit l, Meter meter, TextBlock text, bool animate)
     {
-        Estimate e = l == null ? null : forecast.Get(l, DateTime.Now);
+        Estimate e = l == null ? null : Forecast.Get(l, history.Of(l), DateTime.Now);
         meter.Set(l == null ? 0 : l.Percent, e, animate);
         text.Text = l == null ? "–" : Pct(l.Percent);
         text.Foreground = e != null && e.RunsOutAt != null ? Theme.Alert : Theme.Text;
@@ -440,7 +659,7 @@ class Bar : Window
                 {
                     limits = got;
                     updated = DateTime.Now;
-                    foreach (Limit l in got) forecast.Add(l, updated);
+                    history.Add(got, updated);
                 }
                 spark.Pulse(false);
                 Render(true);
@@ -494,7 +713,7 @@ class Bar : Window
 
     // ------------------------------------------------------------ details card
 
-    void OpenPopup() { FillPopup(); popup.IsOpen = true; }
+    void OpenPopup() { closing.Stop(); FillPopup(); popup.IsOpen = true; }
 
     void FillPopup()
     {
@@ -509,10 +728,20 @@ class Bar : Window
                 pct.HorizontalAlignment = HorizontalAlignment.Right;
                 head.Children.Add(pct);
                 stack.Children.Add(head);
-                var m = new Meter(232, 5);
-                Estimate e = forecast.Get(l, DateTime.Now);
-                m.Set(l.Percent, e, false);
-                stack.Children.Add(m);
+                Estimate e = Forecast.Get(l, history.Of(l), DateTime.Now);
+                if (l.ResetAt != null && l.ResetAt.Value > DateTime.Now)
+                {
+                    string normal = pct.Text;
+                    stack.Children.Add(new Chart(l, history.Of(l), e, DateTime.Now, 242, 58,
+                        t => pct.Text = t ?? normal) { Margin = new Thickness(-5, 0, -5, 0) });
+                    stack.Children.Add(TimeAxis(l));
+                }
+                else
+                {
+                    var m = new Meter(232, 5);
+                    m.Set(l.Percent, e, false);
+                    stack.Children.Add(m);
+                }
                 if (l.ResetText != "")
                 {
                     var r = Label(ResetLabel(l), 11, Theme.Muted, FontWeights.Normal);
@@ -535,13 +764,26 @@ class Bar : Window
             BorderBrush = Theme.Edge, BorderThickness = new Thickness(0, 1, 0, 0),
             Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(0, 9, 0, 0), Child = f
         });
-        popup.Child = new Border
-        {
-            Margin = new Thickness(12, 12, 12, 8), Padding = new Thickness(14, 12, 14, 11),
-            CornerRadius = new CornerRadius(10), Background = Theme.Card,
-            BorderBrush = Theme.Edge, BorderThickness = new Thickness(1), Child = stack,
-            Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 2, Opacity = 0.35 }
-        };
+        card.Margin = new Thickness(12, 12, 12, 8);
+        card.Padding = new Thickness(14, 12, 14, 11);
+        card.CornerRadius = new CornerRadius(10);
+        card.Background = Theme.Card;
+        card.BorderBrush = Theme.Edge;
+        card.BorderThickness = new Thickness(1);
+        card.Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 2, Opacity = 0.35 };
+        card.Child = stack;
+    }
+
+    static UIElement TimeAxis(Limit l)
+    {
+        DateTime end = l.ResetAt.Value, start = end - Forecast.Window(l);
+        string f = end - start > TimeSpan.FromDays(1) ? "MMM d" : "t";
+        var g = new Grid();
+        g.Children.Add(Label(start.ToString(f), 10, Theme.Muted, FontWeights.Normal));
+        var r = Label(end.ToString(f), 10, Theme.Muted, FontWeights.Normal);
+        r.HorizontalAlignment = HorizontalAlignment.Right;
+        g.Children.Add(r);
+        return g;
     }
 
     static string Nice(string n)

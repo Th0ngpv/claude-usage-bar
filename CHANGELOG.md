@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.0
+
+- Graphs: hover to see how each limit built up, with the forecast as a dashed line
+- Point at a graph to see the usage at that time
+- The card stays open when you move the mouse onto it
+- Readings are saved on your PC for about 8 days, so graphs and forecasts survive a restart
+
 ## v1.1.0
 
 - Forecast: see whether you'll run out before the reset at your current pace, and roughly when
