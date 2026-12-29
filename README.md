@@ -9,6 +9,7 @@ See your Claude usage limits at a glance, in the empty left corner of the Window
 - **Two bars:** your 5-hour session and your 7-day limit. A bar turns red at 90%.
 - **Forecast:** see whether you'll run out before the reset at your current pace, and roughly when.
 - **Graphs:** see how your usage built up over the session and the week, and which projects used the most.
+- **Cost estimate:** see how many tokens you've used and what they would cost through the API.
 - **Reset notification:** hear when a limit you hit has reset, and which chats are waiting to continue.
 - **Blends in:** transparent background, and it follows Windows light and dark mode.
 - **Small:** one exe under 100 KB, built from one C# file, with nothing else to install.
@@ -34,7 +35,7 @@ The exe isn't code-signed, so Windows SmartScreen may warn you the first time. Y
 | Hover | Shows a graph of every limit, when it resets and the forecast |
 | Point at a graph | Shows the usage at that time, and the project using the most |
 | Click | Refreshes now (it also refreshes every 3 minutes) |
-| Right-click | Refresh, turn projects or notifications on and off, Start with Windows, Quit |
+| Right-click | Refresh, turn projects, API cost or notifications on and off, Start with Windows, Quit |
 
 The bar hides while a fullscreen app is in front.
 
@@ -75,6 +76,18 @@ The numbers beside the project names add up to the limit's total. With 64% used,
 A project is the folder you opened Claude Code in. The split is an estimate: Claude Code only reports one total, so the bar shares each rise out by the tokens every project used at the time, weighted by API prices (output costs more than re-reading a cached conversation, for example). Usage from claude.ai, your phone or another computer can't be split, so it counts as "Other", or goes to a project you were using at the same moment.
 
 To hide project names, for example while sharing your screen, right-click and turn off **Show projects**.
+
+## Cost estimate
+
+A line such as "≈ $4.26 at API prices · 10M tokens" shows what Claude Code has used on this PC since that limit started.
+
+**It isn't a bill.** With a Claude subscription you pay your plan's price, whatever this number says. It shows what the same work would cost through the Claude API.
+
+- Prices are Anthropic's API list prices from December 2026, built into the bar. If they change, the estimate is off until the bar is updated.
+- Tokens include re-reading the conversation on every reply. That is most of the count, but it is cheap, so tokens and cost don't rise together.
+- Web search fees, and usage from claude.ai or other computers, aren't included.
+
+To hide it, right-click and turn off **Show API cost**.
 
 ## When a limit resets
 

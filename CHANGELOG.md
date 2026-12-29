@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.0
+
+- Cost estimate: see the tokens used in each session and week, and what they would cost at API prices
+- Menu option to hide the cost
+- The project split now accounts for fast mode and for long Haiku prompts, which cost more
+
 ## v1.3.0
 
 - Projects: graphs are colored by which projects used the most, estimated from Claude Code's logs on your PC

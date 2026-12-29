@@ -28,8 +28,8 @@ using Path = System.IO.Path;
 [assembly: System.Reflection.AssemblyTitle("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyProduct("Claude Usage Bar")]
 [assembly: System.Reflection.AssemblyDescription("Claude usage limits on the Windows taskbar")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.0")]
 
 class Limit
 {
@@ -249,7 +249,8 @@ struct Use // one Claude reply
 {
     public DateTime Time;
     public string Project; // log folder, one per folder Claude Code was opened in
-    public double Weight;  // relative cost
+    public double Weight;  // cost at API prices, in millionths of a dollar
+    public double Tokens;  // all kinds, including re-reading a cached conversation
 }
 
 class Stop // a chat cut off by a usage limit and not continued since
@@ -384,7 +385,13 @@ class TokenLog
         Use old;
         bool seen = uses.TryGetValue(id, out old); // resumed chats repeat earlier replies
         double w = Weight(Str(message, "model"), u);
-        uses[id] = new Use { Time = seen ? old.Time : time, Project = seen ? old.Project : project, Weight = seen ? Math.Max(w, old.Weight) : w };
+        double tokens = Num(u, "input_tokens") + Num(u, "output_tokens")
+            + Num(u, "cache_read_input_tokens") + Num(u, "cache_creation_input_tokens");
+        uses[id] = new Use
+        {
+            Time = seen ? old.Time : time, Project = seen ? old.Project : project,
+            Weight = seen ? Math.Max(w, old.Weight) : w, Tokens = seen ? Math.Max(tokens, old.Tokens) : tokens
+        };
     }
 
     // Log folders are named after the path with symbols replaced, so match that to find the real name.
@@ -420,7 +427,7 @@ class TokenLog
         return o != null && o.TryGetValue(key, out v) && v != null ? Convert.ToDouble(v, CultureInfo.InvariantCulture) : 0;
     }
 
-    // API list prices stand in for how much each kind of token counts towards the limit.
+    // Cost at API list prices (December 2026). Also stands in for how much each reply counts towards the limit.
     // Input $/M and the cache-read multiplier; output is 5x input, cache writes 1.25x (5 min) or 2x (1 hour).
     public static double Weight(string model, Dictionary<string, object> u)
     {
@@ -439,6 +446,9 @@ class TokenLog
         else if (model.Contains("5-5") || model.Contains("5-6")) { input = 4; read = 0.05; }
 
         double write = Num(u, "cache_creation_input_tokens"), hour = Num(Obj(u, "cache_creation"), "ephemeral_1h_input_tokens");
+        double prompt = Num(u, "input_tokens") + Num(u, "cache_read_input_tokens") + write;
+        if (input == 0.1 && prompt > 100000) input = 0.5; // Haiku 5.5 costs more for long prompts
+        if (Str(u, "speed") == "fast") input *= 2;
         return input * (Num(u, "input_tokens") + 5 * Num(u, "output_tokens") + read * Num(u, "cache_read_input_tokens")
             + 2 * hour + 1.25 * Math.Max(0, write - hour));
     }
@@ -1206,6 +1216,15 @@ class Bar : Window
                     f1.Margin = new Thickness(0, 2, 0, 0);
                     f1.TextWrapping = TextWrapping.Wrap;
                     stack.Children.Add(f1);
+                    string cost = l.ResetAt == null || !settings["cost"] ? null
+                        : CostLabel(activity.Uses.Where(u => u.Time > l.ResetAt.Value - Forecast.Window(l)));
+                    if (cost != null)
+                    {
+                        var c = Label(cost, 11, Theme.Muted, FontWeights.Normal);
+                        c.Margin = new Thickness(0, 2, 0, 0);
+                        c.TextWrapping = TextWrapping.Wrap;
+                        stack.Children.Add(c);
+                    }
                 }
             }
         string foot = error != null ? error + ". Click to retry."
@@ -1305,6 +1324,20 @@ class Bar : Window
         if (n == "Current session") return "Session (5h)";
         if (n == "Current week (all models)") return "Week, all models";
         return n.Replace("Current week (", "Week, ").Replace(")", "");
+    }
+
+    // What Claude Code used on this PC would cost through the API, or null if there is nothing to show.
+    public static string CostLabel(IEnumerable<Use> uses)
+    {
+        double dollars = 0, tokens = 0;
+        foreach (Use u in uses) { dollars += u.Weight / 1e6; tokens += u.Tokens; }
+        if (tokens <= 0) return null;
+        var c = CultureInfo.InvariantCulture;
+        string money = dollars < 0.01 ? "under $0.01" : "≈ $" + dollars.ToString(dollars < 99.995 ? "0.00" : "#,0", c);
+        string count = tokens < 1e3 ? tokens.ToString("0", c) : tokens < 999.5e3 ? (tokens / 1e3).ToString("0", c) + "K"
+            : tokens < 9.95e6 ? (tokens / 1e6).ToString("0.0", c) + "M" : tokens < 999.5e6 ? (tokens / 1e6).ToString("0", c) + "M"
+            : (tokens / 1e9).ToString("0.0", c) + "B";
+        return money + " at API prices · " + count + " tokens";
     }
 
     public static string EstimateLabel(Limit l, Estimate e)
@@ -1407,11 +1440,13 @@ class Bar : Window
         var login = new MenuItem { Header = "Start with Windows", IsChecked = StartsAtLogin };
         login.Click += delegate { StartsAtLogin = !StartsAtLogin; };
         var projects = Toggle("Show projects", "projects");
+        var cost = Toggle("Show API cost", "cost");
         var notify = Toggle("Notify when limit resets", "reset-notification");
         var quit = new MenuItem { Header = "Quit" };
         quit.Click += delegate { CloseToast(); Application.Current.Shutdown(); };
         menu.Items.Add(refresh);
         menu.Items.Add(projects);
+        menu.Items.Add(cost);
         menu.Items.Add(notify);
         menu.Items.Add(login);
         menu.Items.Add(quit);
